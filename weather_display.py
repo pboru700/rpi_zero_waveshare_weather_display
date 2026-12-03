@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch current weather / air quality and show it on a Waveshare 2.13" e-Paper HAT (V4).
+"""Fetch current weather / air quality from Airly and show it on a Waveshare 2.13" e-Paper HAT (V4).
 
 Flow: read config -> fetch data -> render image in memory -> push it to the display once.
 The display is touched only at the very end, so a network failure never leaves it
@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from dotenv import load_dotenv
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
 
 BASE_DIR = os.path.dirname(os.path.realpath(__file__))
 PIC_DIR = os.path.join(BASE_DIR, "pic")
@@ -65,13 +65,9 @@ def parse_args():
     parser.add_argument(
         "--location", default="lodz_bartoka",
         help=(
-            "Location ID for the chosen station.\n"
-            "The location should be available in datafile under stations/<api_provider>."
+            "Airly station to read measurements from.\n"
+            "The location should be available in datafile under stations."
         ),
-    )
-    parser.add_argument(
-        "--source", default="airly", choices=sorted(PROVIDERS),
-        help="Choose source for weather data.",
     )
     parser.add_argument(
         "--preview", metavar="PNG",
@@ -137,44 +133,47 @@ def fetch_airly(lat, lon, location_id, token):
     )
 
 
-# To add a source: write fetch_<name>(lat, lon, location_id, token) -> Weather and register it here.
-PROVIDERS = {"airly": fetch_airly}
-
-
 def load_weather(args):
     with open(args.datafile) as f:
         config = json.load(f)
     geo = config["geographic_locations"][args.city]
-    location_id = config["stations"][args.source][args.location]
+    location_id = config["stations"][args.location]
 
-    token = os.environ.get(args.source.upper())
+    token = os.environ.get("AIRLY")
     if not token:
-        raise RuntimeError(f"Missing API token: set {args.source.upper()} in .env or environment")
+        raise RuntimeError("Missing API token: set AIRLY in .env or environment")
 
-    return PROVIDERS[args.source](geo["latitude"], geo["longitude"], location_id, token)
+    return fetch_airly(geo["latitude"], geo["longitude"], location_id, token)
 
 
 # ---------------------------------------------------------------------- Drawing
 #
-# Layout (250 x 122 px), three columns split by vertical lines:
+# Layout (250 x 122 px), three columns split by thin vertical lines:
 #
 #   +---------+--------------------+--------+
-#   | PM2.5   | sky                | cal 48 |   even ISO weeks: calendar + number, N, smiley;
-#   | value   | temperature        |  N     |   odd weeks: larger calendar icon
-#   +---------+--------------------+        |   above the week number only
-#   | PM10    | humidity           |  :)    |
-#   | value   | pressure           |        |
+#   | PM2.5   | sky                | cal 48 |   week panel, always white on black:
+#   | value   | temperature        |  N     |     even ISO weeks: calendar + number,
+#   | ------- | ------------------ |        |       big N, smiley
+#   | PM10    | humidity           |  :)    |     odd ISO weeks: larger calendar above
+#   | value   | pressure           |        |       the number, centred vertically
 #   +---------+--------------------+--------+
+#
+# Values are drawn large with a smaller unit on the same baseline (e.g. "-12.7" + "°C").
 
-LINE_W = 4
+LINE_W = 2
+LINE_INSET = 4          # inner lines stop this far from edges and crossings
 LEFT_LINE_X = 79        # between air quality and weather readings
 RIGHT_LINE_X = 189      # between weather readings and the week panel
 MID_LINE_Y = 59         # splits the two left columns into upper / lower half
 CORNER_SIZE = 3
+UNIT_FONT_SIZE = 14
 
 PM_COLUMN_CENTER = LEFT_LINE_X // 2
-PM_COLUMN_WIDTH = LEFT_LINE_X - LINE_W
-WEEK_COLUMN_CENTER = (RIGHT_LINE_X + LINE_W // 2 + CANVAS_W) // 2
+PM_COLUMN_WIDTH = LEFT_LINE_X - 2 * LINE_INSET
+READINGS_X = LEFT_LINE_X + 6                      # common left edge of the reading icons
+READINGS_TEXT_X = READINGS_X + 19                 # common left edge of the reading values
+WEEK_PANEL_X = RIGHT_LINE_X + 1
+WEEK_PANEL_W = CANVAS_W - WEEK_PANEL_X
 
 
 @lru_cache(maxsize=None)
@@ -189,6 +188,10 @@ def load_icon(filename, rotation=0):
         return img.rotate(rotation) if rotation else img.copy()
 
 
+def value_unit_width(value, unit, size=FONT_SIZE, unit_size=UNIT_FONT_SIZE):
+    return load_font(size).getlength(value) + 1 + load_font(unit_size).getlength(unit)
+
+
 class Canvas:
     """1-bit image plus helpers for placing text and icons on it."""
 
@@ -198,18 +201,21 @@ class Canvas:
         self.image = Image.new("1", (width, height), WHITE)
         self._draw = ImageDraw.Draw(self.image)
 
-    def text(self, x, y, text, size=FONT_SIZE):
-        self._draw.text((x, y), text, fill=BLACK, font=load_font(size))
+    def text(self, x, y, text, size=FONT_SIZE, anchor="la"):
+        self._draw.text((x, y), text, fill=BLACK, font=load_font(size), anchor=anchor)
 
-    def text_centered(self, center_x, y, text, size=FONT_SIZE, max_width=None):
-        """Draw text horizontally centred on center_x; shrink the font if it is wider than max_width."""
-        while max_width and size > 10 and load_font(size).getlength(text) > max_width:
-            size -= 1
-        self._draw.text((center_x, y), text, fill=BLACK, font=load_font(size), anchor="mt")
+    def text_centered(self, center_x, y, text, size=FONT_SIZE):
+        """Draw text horizontally centred on center_x, y is the top of the text."""
+        self.text(center_x, y, text, size, anchor="mt")
 
     def text_left_middle(self, x, middle_y, text, size=FONT_SIZE):
         """Draw text starting at x, vertically centred on middle_y (to line up with an icon)."""
-        self._draw.text((x, middle_y), text, fill=BLACK, font=load_font(size), anchor="lm")
+        self.text(x, middle_y, text, size, anchor="lm")
+
+    def value_with_unit(self, x, baseline, value, unit, size=FONT_SIZE, unit_size=UNIT_FONT_SIZE):
+        """Large value followed by a smaller unit, both sitting on the same baseline."""
+        self.text(x, baseline, value, size, anchor="ls")
+        self.text(x + load_font(size).getlength(value) + 1, baseline, unit, unit_size, anchor="ls")
 
     def icon(self, x, y, filename, rotation=0):
         self.image.paste(load_icon(filename, rotation), (x, y))
@@ -220,6 +226,9 @@ class Canvas:
     def line(self, start, end, width=LINE_W):
         self._draw.line([start, end], fill=BLACK, width=width)
 
+    def paste(self, image, x, y):
+        self.image.paste(image, (x, y))
+
 
 def air_quality_emote(value, norm):
     if value <= norm:
@@ -229,27 +238,36 @@ def air_quality_emote(value, norm):
     return "emote_bad_air.bmp"
 
 
-def draw_frame(canvas):
-    w, h = canvas.width, canvas.height
-    canvas.line((LEFT_LINE_X, 1), (LEFT_LINE_X, h))
-    canvas.line((RIGHT_LINE_X, 1), (RIGHT_LINE_X, h))
-    canvas.line((1, MID_LINE_Y), (RIGHT_LINE_X, MID_LINE_Y))
+def draw_lines(canvas):
+    """Thin dividers; inner ones stop short of edges and crossings so sections read as tiles."""
+    h, gap = canvas.height, LINE_INSET
+    canvas.line((LEFT_LINE_X, gap), (LEFT_LINE_X, h - 1 - gap))
+    canvas.line((RIGHT_LINE_X, 0), (RIGHT_LINE_X, h - 1))
+    canvas.line((gap, MID_LINE_Y), (LEFT_LINE_X - gap, MID_LINE_Y))
+    canvas.line((LEFT_LINE_X + gap, MID_LINE_Y), (RIGHT_LINE_X - gap, MID_LINE_Y))
 
-    far_x, far_y = w - CORNER_SIZE, h - CORNER_SIZE
+
+def draw_left_corners(canvas):
+    # Only on the left: corner.bmp has white pixels, which would notch the black week panel.
     canvas.icon(0, 0, "corner.bmp")
-    canvas.icon(far_x, 0, "corner.bmp", 270)
-    canvas.icon(0, far_y, "corner.bmp", 90)
-    canvas.icon(far_x, far_y, "corner.bmp", 180)
+    canvas.icon(0, canvas.height - CORNER_SIZE, "corner.bmp", 90)
 
 
 def draw_pollutant(canvas, y, icon, value, norm):
     """Pollutant icon + air-quality emote side by side, value/norm centred under them."""
     canvas.icon(6, y, icon)
+    baseline = y + 54
     if value is None or norm is None:
-        canvas.text_centered(PM_COLUMN_CENTER, y + 34, "--")
+        canvas.text(PM_COLUMN_CENTER, baseline, "--", anchor="ms")
         return
     canvas.icon(42, y, air_quality_emote(value, norm))
-    canvas.text_centered(PM_COLUMN_CENTER, y + 34, f"{value:.0f}/{norm:.0f}", max_width=PM_COLUMN_WIDTH)
+
+    text, unit = f"{value:.0f}", f"/{norm:.0f}"
+    size = FONT_SIZE
+    while size > 12 and value_unit_width(text, unit, size) > PM_COLUMN_WIDTH:
+        size -= 1  # very high readings (e.g. "123/15") must not run into the divider
+    x = round(PM_COLUMN_CENTER - value_unit_width(text, unit, size) / 2)
+    canvas.value_with_unit(x, baseline, text, unit, size)
 
 
 def draw_air_quality(canvas, weather):
@@ -263,53 +281,53 @@ def draw_sky(canvas, x, y):
     canvas.icon(x + 64, y + 4, "clouds_advanced_02.bmp")
 
 
-def draw_reading(canvas, x, y, text, icon, font_size=FONT_SIZE):
-    if text is None:
-        draw_sky(canvas, x, y)  # decorative filler instead of an empty slot
+def draw_reading(canvas, icon_y, baseline, value, pattern, unit, icon):
+    if value is None:
+        draw_sky(canvas, READINGS_X, icon_y)  # decorative filler instead of an empty slot
         return
-    canvas.text(x + 18, y, text, font_size)
-    canvas.icon(x, y + 2, icon)
-
-
-def fmt(value, pattern):
-    return None if value is None else pattern.format(value)
+    canvas.icon(READINGS_X, icon_y, icon)
+    canvas.value_with_unit(READINGS_TEXT_X, baseline, pattern.format(value), unit)
 
 
 def draw_conditions(canvas, weather):
-    x = LEFT_LINE_X + 5
-    draw_sky(canvas, x, 6)
-    draw_reading(canvas, x, 24, fmt(weather.temp, "{:.1f}°C"), "termometer.bmp")
-    draw_reading(canvas, x, 64, fmt(weather.humi, "{:.0f}%"), "water_droplet.bmp")
-    draw_reading(canvas, x, 94, fmt(weather.pres, "{:.0f}hPa"), "pressure.bmp", font_size=20)
+    draw_sky(canvas, READINGS_X, 6)
+    draw_reading(canvas, 26, 51, weather.temp, "{:.1f}", "°C", "termometer.bmp")
+    draw_reading(canvas, 66, 88, weather.humi, "{:.0f}", "%", "water_droplet.bmp")
+    draw_reading(canvas, 96, 115, weather.pres, "{:.0f}", "hPa", "pressure.bmp")
 
 
-def draw_week(canvas, week):
-    """ISO week number; even weeks: calendar + number on top, then a big "N" and a smiley."""
-    cx = WEEK_COLUMN_CENTER
+def week_panel(week):
+    """Week panel image, drawn black on white and returned inverted (white on black)."""
+    panel = Canvas(WEEK_PANEL_W, CANVAS_H)
+    cx = panel.width // 2
+    text = str(week)
     if week % 2 == 0:
         calendar, gap, size = "calendar_big_01.bmp", 2, 22
         icon_w = load_icon(calendar).width
-        x = round(cx - (icon_w + gap + load_font(size).getlength(str(week))) / 2)
-        canvas.icon(x, 3, calendar)
-        canvas.text_left_middle(x + icon_w + gap, 14, str(week), size)
-        canvas.text_centered(cx, 34, "N", 44)
-        canvas.icon_centered(cx, 84, "emote_smile.bmp")
-    else:
-        # Calendar + number as one block, centred on the middle of the screen height.
-        calendar, gap, text = "calendar_big_02.bmp", 6, str(week)
-        _, text_top, _, text_bottom = load_font(FONT_SIZE).getbbox(text, anchor="mt")
-        block_h = load_icon(calendar).height + gap + (text_bottom - text_top)
-        y = round((canvas.height - block_h) / 2)
-        canvas.icon_centered(cx, y, calendar)
-        canvas.text_centered(cx, y + load_icon(calendar).height + gap - text_top, text)
+        x = round(cx - (icon_w + gap + load_font(size).getlength(text)) / 2)
+        panel.icon(x, 3, calendar)
+        panel.text_left_middle(x + icon_w + gap, 14, text, size)
+        panel.text_centered(cx, 34, "N", 44)
+        panel.icon_centered(cx, 84, "emote_smile.bmp")
+        return ImageChops.invert(panel.image)
+
+    # Calendar + number as one block, centred on the middle of the screen height.
+    calendar, gap = "calendar_big_02.bmp", 6
+    icon_h = load_icon(calendar).height
+    _, text_top, _, text_bottom = load_font(FONT_SIZE).getbbox(text, anchor="mt")
+    y = round((panel.height - (icon_h + gap + text_bottom - text_top)) / 2)
+    panel.icon_centered(cx, y, calendar)
+    panel.text_centered(cx, y + icon_h + gap - text_top, text)
+    return ImageChops.invert(panel.image)
 
 
 def render(weather, week, rotate=False):
     canvas = Canvas()
-    draw_frame(canvas)
+    draw_lines(canvas)
     draw_air_quality(canvas, weather)
     draw_conditions(canvas, weather)
-    draw_week(canvas, week)
+    canvas.paste(week_panel(week), WEEK_PANEL_X, 0)
+    draw_left_corners(canvas)
     return canvas.image.rotate(180) if rotate else canvas.image
 
 

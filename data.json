@@ -6,11 +6,6 @@
     }
   },
   "stations": {
-    "aqicn": {
-      "lodz_czernika": "A379789"
-    },
-    "airly": {
-      "lodz_bartoka": "8173"
-    }
+    "lodz_bartoka": "8173"
   }
 }

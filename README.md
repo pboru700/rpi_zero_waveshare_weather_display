@@ -2,9 +2,9 @@
 
 ![](./pic/demo.jpeg)
 
-This Python script fetches weather conditions from specified sources and displays them on a Waveshare 2.13inch Touch e-Paper HAT screen along with additional images. It supports fetching data from Airly, and AQICN APIs. This have been tested on Raspberry Pi Zero 2 W.
+This Python script fetches weather conditions and air quality from Airly and displays them on a Waveshare 2.13inch Touch e-Paper HAT screen along with additional images. This has been tested on Raspberry Pi Zero 2 W.
 
-The right-hand panel shows the current ISO 8601 week number; in even weeks it is shown as a large "N" with the number and a smiley, in odd weeks with a calendar icon.
+The right-hand panel (white on black) shows the current ISO 8601 week number; in even weeks it is shown as a large "N" with the number and a smiley, in odd weeks with a calendar icon.
 
 ## Prerequisites
 
@@ -24,12 +24,11 @@ Set AIRLY environment variable (or put `AIRLY=<token>` in `.env`)
 Usage
 
 ```
-python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--source SOURCE] [--preview PNG] [-v]
+python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--preview PNG] [-v]
 --datafile: Path to the JSON file containing geographic locations and station IDs. Default is data.json.
 --rotate: Rotate the image by 180 degrees (optional).
 --city: Specify the city for weather conditions.
---location: Specify the location ID for the chosen station.
---source: Chose source for weather data, available choices are: airly
+--location: Specify the Airly station (a key under `stations` in the data file).
 --preview: Save the rendered image to a PNG file instead of using the display (works without the HAT).
 -v, --verbose: Enable debug logging.
 ```
@@ -48,12 +47,10 @@ For usage run:
 python weather_display.py --help
 ```
 
-## Adding sources
+## Adding locations
 
-- Add required API token to e.g. `.env` (variable name = source name in upper case)
-- Write a `fetch_<source>(lat, lon, location_id, token)` function returning a `Weather` object
-- Register it in the `PROVIDERS` dictionary (it becomes a valid `--source` choice automatically)
-- Add `geographic_locations` and `stations` to `data.json` file
+- Add the city coordinates under `geographic_locations` in `data.json`
+- Add the Airly installation ID under `stations` in `data.json` (name -> ID)
 
 ## Adding script execution to cron
 
