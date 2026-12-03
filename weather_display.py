@@ -11,6 +11,7 @@ import logging
 import os
 import sys
 import time
+from datetime import date
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
@@ -154,6 +155,27 @@ def load_weather(args):
 
 
 # ---------------------------------------------------------------------- Drawing
+#
+# Layout (250 x 122 px), three columns split by vertical lines:
+#
+#   +---------+--------------------+--------+
+#   | PM2.5   | sky                | cal 48 |   even ISO weeks: calendar + number, N, smiley;
+#   | value   | temperature        |  N     |   odd weeks: larger calendar icon
+#   +---------+--------------------+        |   above the week number only
+#   | PM10    | humidity           |  :)    |
+#   | value   | pressure           |        |
+#   +---------+--------------------+--------+
+
+LINE_W = 4
+LEFT_LINE_X = 79        # between air quality and weather readings
+RIGHT_LINE_X = 189      # between weather readings and the week panel
+MID_LINE_Y = 59         # splits the two left columns into upper / lower half
+CORNER_SIZE = 3
+
+PM_COLUMN_CENTER = LEFT_LINE_X // 2
+PM_COLUMN_WIDTH = LEFT_LINE_X - LINE_W
+WEEK_COLUMN_CENTER = (RIGHT_LINE_X + LINE_W // 2 + CANVAS_W) // 2
+
 
 @lru_cache(maxsize=None)
 def load_font(size):
@@ -179,10 +201,23 @@ class Canvas:
     def text(self, x, y, text, size=FONT_SIZE):
         self._draw.text((x, y), text, fill=BLACK, font=load_font(size))
 
+    def text_centered(self, center_x, y, text, size=FONT_SIZE, max_width=None):
+        """Draw text horizontally centred on center_x; shrink the font if it is wider than max_width."""
+        while max_width and size > 10 and load_font(size).getlength(text) > max_width:
+            size -= 1
+        self._draw.text((center_x, y), text, fill=BLACK, font=load_font(size), anchor="mt")
+
+    def text_left_middle(self, x, middle_y, text, size=FONT_SIZE):
+        """Draw text starting at x, vertically centred on middle_y (to line up with an icon)."""
+        self._draw.text((x, middle_y), text, fill=BLACK, font=load_font(size), anchor="lm")
+
     def icon(self, x, y, filename, rotation=0):
         self.image.paste(load_icon(filename, rotation), (x, y))
 
-    def line(self, start, end, width):
+    def icon_centered(self, center_x, y, filename):
+        self.icon(center_x - load_icon(filename).width // 2, y, filename)
+
+    def line(self, start, end, width=LINE_W):
         self._draw.line([start, end], fill=BLACK, width=width)
 
 
@@ -194,63 +229,87 @@ def air_quality_emote(value, norm):
     return "emote_bad_air.bmp"
 
 
-def draw_frame(canvas, line_width=4, corner_size=3):
-    """Cross splitting the screen into quadrants plus rounded corners."""
+def draw_frame(canvas):
     w, h = canvas.width, canvas.height
-    x_mid = w // 2 - line_width // 2
-    y_mid = h // 2 - line_width // 2
-    canvas.line((1, y_mid), (w, y_mid), line_width)
-    canvas.line((x_mid, 1), (x_mid, h), line_width)
+    canvas.line((LEFT_LINE_X, 1), (LEFT_LINE_X, h))
+    canvas.line((RIGHT_LINE_X, 1), (RIGHT_LINE_X, h))
+    canvas.line((1, MID_LINE_Y), (RIGHT_LINE_X, MID_LINE_Y))
 
-    far_x, far_y = w - corner_size, h - corner_size
+    far_x, far_y = w - CORNER_SIZE, h - CORNER_SIZE
     canvas.icon(0, 0, "corner.bmp")
     canvas.icon(far_x, 0, "corner.bmp", 270)
     canvas.icon(0, far_y, "corner.bmp", 90)
     canvas.icon(far_x, far_y, "corner.bmp", 180)
 
 
-def draw_pollutant(canvas, x, icon_y, text_y, icon, value, norm):
-    canvas.icon(x + 22, icon_y, icon)
+def draw_pollutant(canvas, y, icon, value, norm):
+    """Pollutant icon + air-quality emote side by side, value/norm centred under them."""
+    canvas.icon(6, y, icon)
     if value is None or norm is None:
-        canvas.text(x + 4, text_y, "--")
+        canvas.text_centered(PM_COLUMN_CENTER, y + 34, "--")
         return
-    canvas.icon(x + 62, icon_y, air_quality_emote(value, norm))
-    canvas.text(x + 4, text_y, f"{value}/{norm}")
+    canvas.icon(42, y, air_quality_emote(value, norm))
+    canvas.text_centered(PM_COLUMN_CENTER, y + 34, f"{value:.0f}/{norm:.0f}", max_width=PM_COLUMN_WIDTH)
 
 
-def draw_air_quality(canvas, weather, x=6, y=4):
-    """Left half: PM2.5 (upper quadrant) and PM10 (lower quadrant)."""
-    draw_pollutant(canvas, x, y, y + 29, "pm25_icon.bmp", weather.pm25, weather.pm25_norm)
-    draw_pollutant(canvas, x, y + 62, y + 92, "pm10_icon.bmp", weather.pm10, weather.pm10_norm)
+def draw_air_quality(canvas, weather):
+    draw_pollutant(canvas, 2, "pm25_icon.bmp", weather.pm25, weather.pm25_norm)
+    draw_pollutant(canvas, MID_LINE_Y + 5, "pm10_icon.bmp", weather.pm10, weather.pm10_norm)
 
 
 def draw_sky(canvas, x, y):
     canvas.icon(x, y, "sun.bmp")
-    canvas.icon(x + 36, y + 2, "clouds_advanced_01.bmp")
-    canvas.icon(x + 76, y + 4, "clouds_advanced_02.bmp")
+    canvas.icon(x + 27, y + 2, "clouds_advanced_01.bmp")
+    canvas.icon(x + 64, y + 4, "clouds_advanced_02.bmp")
 
 
-def draw_reading(canvas, x, y, value, unit, icon, font_size=FONT_SIZE):
-    if value is None:
+def draw_reading(canvas, x, y, text, icon, font_size=FONT_SIZE):
+    if text is None:
         draw_sky(canvas, x, y)  # decorative filler instead of an empty slot
         return
-    canvas.text(x + 20, y, f"{value}{unit}", font_size)
-    canvas.icon(x + 2, y + 2, icon)
+    canvas.text(x + 18, y, text, font_size)
+    canvas.icon(x, y + 2, icon)
+
+
+def fmt(value, pattern):
+    return None if value is None else pattern.format(value)
 
 
 def draw_conditions(canvas, weather):
-    """Right half: temperature, humidity and pressure under a decorative sky."""
-    draw_sky(canvas, 134, 6)
-    draw_reading(canvas, 132, 24, weather.temp, "°C", "termometer.bmp")
-    draw_reading(canvas, 130, 64, weather.humi, "%", "water_droplet.bmp")
-    draw_reading(canvas, 126, 94, weather.pres, "hPa", "pressure.bmp", font_size=20)
+    x = LEFT_LINE_X + 5
+    draw_sky(canvas, x, 6)
+    draw_reading(canvas, x, 24, fmt(weather.temp, "{:.1f}°C"), "termometer.bmp")
+    draw_reading(canvas, x, 64, fmt(weather.humi, "{:.0f}%"), "water_droplet.bmp")
+    draw_reading(canvas, x, 94, fmt(weather.pres, "{:.0f}hPa"), "pressure.bmp", font_size=20)
 
 
-def render(weather, rotate=False):
+def draw_week(canvas, week):
+    """ISO week number; even weeks: calendar + number on top, then a big "N" and a smiley."""
+    cx = WEEK_COLUMN_CENTER
+    if week % 2 == 0:
+        calendar, gap, size = "calendar_big_01.bmp", 2, 22
+        icon_w = load_icon(calendar).width
+        x = round(cx - (icon_w + gap + load_font(size).getlength(str(week))) / 2)
+        canvas.icon(x, 3, calendar)
+        canvas.text_left_middle(x + icon_w + gap, 14, str(week), size)
+        canvas.text_centered(cx, 34, "N", 44)
+        canvas.icon_centered(cx, 84, "emote_smile.bmp")
+    else:
+        # Calendar + number as one block, centred on the middle of the screen height.
+        calendar, gap, text = "calendar_big_02.bmp", 6, str(week)
+        _, text_top, _, text_bottom = load_font(FONT_SIZE).getbbox(text, anchor="mt")
+        block_h = load_icon(calendar).height + gap + (text_bottom - text_top)
+        y = round((canvas.height - block_h) / 2)
+        canvas.icon_centered(cx, y, calendar)
+        canvas.text_centered(cx, y + load_icon(calendar).height + gap - text_top, text)
+
+
+def render(weather, week, rotate=False):
     canvas = Canvas()
     draw_frame(canvas)
     draw_air_quality(canvas, weather)
     draw_conditions(canvas, weather)
+    draw_week(canvas, week)
     return canvas.image.rotate(180) if rotate else canvas.image
 
 
@@ -287,7 +346,8 @@ def main():
     try:
         weather = load_weather(args)
         log.info("Weather: %s", weather)
-        image = render(weather, rotate=args.rotate)
+        week = date.today().isocalendar()[1]  # ISO 8601 week number
+        image = render(weather, week, rotate=args.rotate)
         if args.preview:
             image.save(args.preview)
             log.info("Preview saved to %s", args.preview)
