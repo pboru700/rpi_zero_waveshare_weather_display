@@ -9,8 +9,8 @@ This Python script fetches weather conditions from specified sources and display
 ```
 Python 3.x installed on your system
 Waveshare 2.13inch Touch e-Paper HAT screen
-Environment variables set up for API tokens (AQICN_TOKEN and AIRLY_TOKEN)
-requests, pandas, dotenv, and PIL Python packages installed
+Environment variable with the API token (AIRLY), e.g. in `.env`
+python-dotenv and Pillow Python packages installed (plus gpiozero/spidev on the Pi)
 Geographic locations and station IDs defined in a JSON file (default: data.json)
 ```
 
@@ -18,16 +18,18 @@ Geographic locations and station IDs defined in a JSON file (default: data.json)
 
 Clone this repository or download the script.
 Install required Python packages using pip3 install -r requirements.txt.
-Set AIRLY_TOKEN environment variable
+Set AIRLY environment variable (or put `AIRLY=<token>` in `.env`)
 Usage
 
 ```
-python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION]
+python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--source SOURCE] [--preview PNG] [-v]
 --datafile: Path to the JSON file containing geographic locations and station IDs. Default is data.json.
 --rotate: Rotate the image by 180 degrees (optional).
 --city: Specify the city for weather conditions.
 --location: Specify the location ID for the chosen station.
 --source: Chose source for weather data, available choices are: airly
+--preview: Save the rendered image to a PNG file instead of using the display (works without the HAT).
+-v, --verbose: Enable debug logging.
 ```
 
 ## Example
@@ -46,11 +48,9 @@ python weather_display.py --help
 
 ## Adding sources
 
-- Add required API token to e.g. `.env`
-- Add source to `--source` argparse argument
-- Add your source to `get_weather_conditions()` function
-- Update path to token under `if __name__ ...` block
-- Add source to `if args.source ...` statement block
+- Add required API token to e.g. `.env` (variable name = source name in upper case)
+- Write a `fetch_<source>(lat, lon, location_id, token)` function returning a `Weather` object
+- Register it in the `PROVIDERS` dictionary (it becomes a valid `--source` choice automatically)
 - Add `geographic_locations` and `stations` to `data.json` file
 
 ## Adding script execution to cron
