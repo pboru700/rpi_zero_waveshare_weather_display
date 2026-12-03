@@ -1,4 +1,3 @@
-requests
 python-dotenv
-pillow
+pillow>=8.0  # text anchors and getlength(); the Pi's system Pillow must be at least this
 gpiozero

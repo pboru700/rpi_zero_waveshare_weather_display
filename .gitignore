@@ -1,3 +1,8 @@
 .env
 .DS_Store
+__pycache__/*
 
+.state.json
+.state.json.tmp
+.last_display.png
+.last_display.png.tmp.png

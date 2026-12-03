@@ -1,16 +1,8 @@
 {
-  "geographic_locations": {
-    "lodz": {
-      "latitude": "51.759445",
-      "longitude": "19.457216"
-    }
-  },
   "stations": {
-    "aqicn": {
-      "lodz_czernika": "A379789"
-    },
-    "airly": {
-      "lodz_bartoka": "8173"
-    }
+    "lodz_bartoka": "8173"
+  },
+  "wind_stations": {
+    "lodz": "12465"
   }
 }
