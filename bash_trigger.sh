@@ -1,5 +1,6 @@
 #!/bin/bash
 
+export GPIOZERO_PIN_FACTORY=native
 cd "$(dirname "$0")";
 CWD="$(pwd)"
 echo $CWD

@@ -2,7 +2,9 @@
 
 ![](./pic/demo.jpeg)
 
-This Python script fetches weather conditions and air quality from Airly and displays them on a Waveshare 2.13inch Touch e-Paper HAT screen along with additional images. This has been tested on Raspberry Pi Zero 2 W.
+This Python script fetches weather conditions and air quality from Airly (and wind from an IMGW synoptic station) and displays them on a Waveshare 2.13inch Touch e-Paper HAT screen along with additional images. This has been tested on Raspberry Pi Zero 2 W.
+
+Wind speed (m/s) and direction come from the IMGW public data API (no token needed), by default from the Łódź-Lublinek synoptic station. The arrow points where the wind blows to; without an arrow it is calm. If IMGW is unreachable or its reading is older than 3 hours, the sky icons are shown instead and the rest of the screen is unaffected.
 
 The right-hand panel (white on black) shows the current ISO 8601 week number; in even weeks it is shown as a large "N" with the number and a smiley, in odd weeks with a calendar icon.
 
@@ -51,6 +53,7 @@ python weather_display.py --help
 
 - Add the city coordinates under `geographic_locations` in `data.json`
 - Add the Airly installation ID under `stations` in `data.json` (name -> ID)
+- Optionally add the IMGW synoptic station ID under `wind_stations` (city -> ID, e.g. `"lodz": "12465"`); station list: https://danepubliczne.imgw.pl/api/data/synop
 
 ## Adding script execution to cron
 

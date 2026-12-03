@@ -7,5 +7,8 @@
   },
   "stations": {
     "lodz_bartoka": "8173"
+  },
+  "wind_stations": {
+    "lodz": "12465"
   }
 }

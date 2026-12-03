@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch current weather / air quality from Airly and show it on a Waveshare 2.13" e-Paper HAT (V4).
+"""Fetch current weather / air quality from Airly (plus wind from IMGW) and show it on a Waveshare 2.13" e-Paper HAT (V4).
 
 Flow: read config -> fetch data -> render image in memory -> push it to the display once.
 The display is touched only at the very end, so a network failure never leaves it
@@ -8,10 +8,11 @@ half-drawn and the panel spends as little time powered as possible.
 import argparse
 import json
 import logging
+import math
 import os
 import sys
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional
@@ -33,6 +34,8 @@ FONT_FILE = "Font.ttc"
 FONT_SIZE = 24
 
 AIRLY_URL = "https://airapi.airly.eu/v2/measurements/point"
+IMGW_SYNOP_URL = "https://danepubliczne.imgw.pl/api/data/synop/id/{}"
+WIND_MAX_AGE = timedelta(hours=3)  # IMGW publishes hourly; skip wind if the feed got stuck
 HTTP_TIMEOUT_S = 10
 HTTP_RETRIES = 3        # right after boot (cron @reboot) the network may not be up yet
 HTTP_RETRY_DELAY_S = 10
@@ -92,12 +95,14 @@ class Weather:
     pm10: Optional[float] = None
     pm25_norm: Optional[float] = None
     pm10_norm: Optional[float] = None
+    wind_speed: Optional[float] = None   # m/s
+    wind_dir: Optional[float] = None     # degrees, direction the wind blows FROM
 
 
-def fetch_json(url, headers=None):
+def fetch_json(url, headers=None, retries=HTTP_RETRIES):
     """GET a JSON document, retrying on network errors and server-side (5xx) failures."""
     request = Request(url, headers=headers or {})
-    for attempt in range(1, HTTP_RETRIES + 1):
+    for attempt in range(1, retries + 1):
         try:
             with urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
                 return json.load(response)
@@ -107,8 +112,8 @@ def fetch_json(url, headers=None):
             error = e
         except (URLError, TimeoutError) as e:
             error = e
-        log.warning("Request failed (attempt %d/%d): %s", attempt, HTTP_RETRIES, error)
-        if attempt < HTTP_RETRIES:
+        log.warning("Request failed (attempt %d/%d): %s", attempt, retries, error)
+        if attempt < retries:
             time.sleep(HTTP_RETRY_DELAY_S)
     raise ConnectionError(f"Could not fetch {url}: {error}")
 
@@ -133,6 +138,23 @@ def fetch_airly(lat, lon, location_id, token):
     )
 
 
+def fetch_imgw_wind(station_id):
+    """Latest wind (speed m/s, direction deg) from an IMGW synoptic station, or (None, None)."""
+    try:
+        # Single attempt: Airly already succeeded, so the network is up; wind is optional.
+        synop = fetch_json(IMGW_SYNOP_URL.format(station_id), retries=1)
+        measured = datetime.strptime(
+            f"{synop['data_pomiaru']} {synop['godzina_pomiaru']}", "%Y-%m-%d %H"
+        ).replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - measured > WIND_MAX_AGE:
+            log.warning("IMGW wind reading from %s is too old, skipping it", measured)
+            return None, None
+        return float(synop["predkosc_wiatru"]), float(synop["kierunek_wiatru"])
+    except Exception as e:  # never let the optional wind reading break the display
+        log.warning("Could not get wind from IMGW station %s: %s", station_id, e)
+        return None, None
+
+
 def load_weather(args):
     with open(args.datafile) as f:
         config = json.load(f)
@@ -143,7 +165,11 @@ def load_weather(args):
     if not token:
         raise RuntimeError("Missing API token: set AIRLY in .env or environment")
 
-    return fetch_airly(geo["latitude"], geo["longitude"], location_id, token)
+    weather = fetch_airly(geo["latitude"], geo["longitude"], location_id, token)
+    wind_station = config.get("wind_stations", {}).get(args.city)
+    if wind_station:
+        weather.wind_speed, weather.wind_dir = fetch_imgw_wind(wind_station)
+    return weather
 
 
 # ---------------------------------------------------------------------- Drawing
@@ -151,7 +177,7 @@ def load_weather(args):
 # Layout (250 x 122 px), three columns split by thin vertical lines:
 #
 #   +---------+--------------------+--------+
-#   | PM2.5   | sky                | cal 48 |   week panel, always white on black:
+#   | PM2.5   | wind  sun (or sky) | cal 48 |   week panel, always white on black:
 #   | value   | temperature        |  N     |     even ISO weeks: calendar + number,
 #   | ------- | ------------------ |        |       big N, smiley
 #   | PM10    | humidity           |  :)    |     odd ISO weeks: larger calendar above
@@ -159,6 +185,8 @@ def load_weather(args):
 #   +---------+--------------------+--------+
 #
 # Values are drawn large with a smaller unit on the same baseline (e.g. "-12.7" + "°C").
+# Wind (from IMGW) replaces the decorative sky row, keeping only the sun on the right;
+# without wind data the full sky stays.
 
 LINE_W = 2
 LINE_INSET = 4          # inner lines stop this far from edges and crossings
@@ -167,6 +195,7 @@ RIGHT_LINE_X = 189      # between weather readings and the week panel
 MID_LINE_Y = 59         # splits the two left columns into upper / lower half
 CORNER_SIZE = 3
 UNIT_FONT_SIZE = 14
+WIND_FONT_SIZE = 20
 
 PM_COLUMN_CENTER = LEFT_LINE_X // 2
 PM_COLUMN_WIDTH = LEFT_LINE_X - 2 * LINE_INSET
@@ -223,11 +252,88 @@ class Canvas:
     def icon_centered(self, center_x, y, filename):
         self.icon(center_x - load_icon(filename).width // 2, y, filename)
 
+    def wind_dial(self, x, y, wind_from_deg):
+        """Wind dial with its top-left corner at (x, y); see wind_dial_image()."""
+        self.paste(wind_dial_image(wind_sector(wind_from_deg)), x, y)
+
     def line(self, start, end, width=LINE_W):
         self._draw.line([start, end], fill=BLACK, width=width)
 
     def paste(self, image, x, y):
         self.image.paste(image, (x, y))
+
+
+# Only two arrows are drawn by hand; the other six directions are their exact mirror
+# images, so all eight look the same. "#" = black pixel. Each sits in the middle of the dial.
+ARROW_UP = (
+    ".....#.....",
+    "....###....",
+    "...#####...",
+    "..#######..",
+    "....###....",
+    "....###....",
+    "....###....",
+    "....###....",
+    "....###....",
+    "....###....",
+    "....###....",
+)
+ARROW_UP_LEFT = (
+    "...........",
+    ".######....",
+    ".#####.....",
+    ".####......",
+    ".#####.....",
+    ".##.###....",
+    ".#...###...",
+    "......###..",
+    ".......###.",
+    "........##.",
+    "...........",
+)
+WIND_DIAL_SIZE = 19         # odd, so the ring and arrows have a single centre pixel
+WIND_RING = (7.0, 9.2)      # inner / outer radius of the ring around the arrow
+
+# Sector the arrow points to (0 = up, clockwise in 45° steps) -> (base arrow, mirror operations).
+ARROW_SECTORS = {
+    0: (ARROW_UP, ()),
+    4: (ARROW_UP, (Image.FLIP_TOP_BOTTOM,)),
+    6: (ARROW_UP, (Image.TRANSPOSE,)),  # mirrored across the diagonal: left
+    2: (ARROW_UP, (Image.TRANSPOSE, Image.FLIP_LEFT_RIGHT)),
+    7: (ARROW_UP_LEFT, ()),
+    1: (ARROW_UP_LEFT, (Image.FLIP_LEFT_RIGHT,)),
+    5: (ARROW_UP_LEFT, (Image.FLIP_TOP_BOTTOM,)),
+    3: (ARROW_UP_LEFT, (Image.FLIP_LEFT_RIGHT, Image.FLIP_TOP_BOTTOM)),
+}
+
+
+def wind_sector(wind_from_deg):
+    """Arrow sector for a wind direction (the arrow points where the wind blows TO), None = calm."""
+    if wind_from_deg is None:
+        return None
+    return round(((wind_from_deg + 180) % 360) / 45) % 8
+
+
+@lru_cache(maxsize=None)
+def wind_dial_image(sector):
+    """Ring with the arrow for the given sector inside; just the ring when sector is None."""
+    size, c = WIND_DIAL_SIZE, WIND_DIAL_SIZE // 2
+    dial = Image.new("1", (size, size), WHITE)
+    for y in range(size):
+        for x in range(size):
+            if WIND_RING[0] <= math.hypot(x - c, y - c) <= WIND_RING[1]:
+                dial.putpixel((x, y), BLACK)
+    if sector is not None:
+        rows, mirrors = ARROW_SECTORS[sector]
+        arrow = Image.new("1", (len(rows[0]), len(rows)), WHITE)
+        for y, row in enumerate(rows):
+            for x, pixel in enumerate(row):
+                if pixel == "#":
+                    arrow.putpixel((x, y), BLACK)
+        for mirror in mirrors:
+            arrow = arrow.transpose(mirror)
+        dial.paste(arrow, (c - arrow.width // 2, c - arrow.height // 2))
+    return dial
 
 
 def air_quality_emote(value, norm):
@@ -289,8 +395,19 @@ def draw_reading(canvas, icon_y, baseline, value, pattern, unit, icon):
     canvas.value_with_unit(READINGS_TEXT_X, baseline, pattern.format(value), unit)
 
 
+def draw_wind(canvas, speed, direction):
+    if speed is None:
+        draw_sky(canvas, READINGS_X, 6)  # no wind data: keep the decorative sky
+        return
+    calm = speed < 0.5
+    canvas.wind_dial(READINGS_X - 1, 3, None if calm else direction)
+    canvas.value_with_unit(READINGS_TEXT_X, 20, f"{speed:.0f}", "m/s", WIND_FONT_SIZE)
+    # Decorative sun in the free space on the right (fits even for two-digit speeds).
+    canvas.icon(RIGHT_LINE_X - LINE_INSET - load_icon("sun.bmp").width, 4, "sun.bmp")
+
+
 def draw_conditions(canvas, weather):
-    draw_sky(canvas, READINGS_X, 6)
+    draw_wind(canvas, weather.wind_speed, weather.wind_dir)
     draw_reading(canvas, 26, 51, weather.temp, "{:.1f}", "°C", "termometer.bmp")
     draw_reading(canvas, 66, 88, weather.humi, "{:.0f}", "%", "water_droplet.bmp")
     draw_reading(canvas, 96, 115, weather.pres, "{:.0f}", "hPa", "pressure.bmp")
