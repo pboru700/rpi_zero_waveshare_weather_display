@@ -6,7 +6,19 @@ This Python script fetches weather conditions and air quality from Airly (and wi
 
 Wind speed (m/s) and direction come from the IMGW public data API (no token needed), by default from the Łódź-Lublinek synoptic station. The arrow points where the wind blows to; without an arrow it is calm. If IMGW is unreachable or its reading is older than 3 hours, the sky icons are shown instead and the rest of the screen is unaffected.
 
-The right-hand panel (white on black) shows the current ISO 8601 week number; in even weeks it is shown as a large "N" with the number and a smiley, in odd weeks with a calendar icon.
+Air quality, temperature, humidity and pressure are read from one Airly installation (by its ID), not interpolated from nearby sensors.
+
+The right-hand panel (white on black) shows a calendar icon with the current ISO 8601 week number at the top, the same in every week; in even weeks an "N" and a smiley appear below it.
+
+### Refreshing and old data
+
+The script remembers what it last put on the screen (`.last_display.png`) and the last good readings (`.state.json`), both next to the script:
+
+- if the new image is identical to the one on screen, the display is not touched at all,
+- otherwise it uses the fast partial refresh (no flashing); every 6th refresh, or when the last full one is more than 12 hours old, is a full refresh to clear ghosting (`--full-refresh` forces one),
+- if Airly cannot be reached, the last readings stay on screen and the week panel shows `!` with the time they were taken (or the date, if not from today).
+
+Delete both files to start from scratch (the next refresh will be a full one).
 
 ## Prerequisites
 
@@ -15,7 +27,7 @@ Python 3.x installed on your system
 Waveshare 2.13inch Touch e-Paper HAT screen
 Environment variable with the API token (AIRLY), e.g. in `.env`
 python-dotenv and Pillow Python packages installed (plus gpiozero/spidev on the Pi)
-Geographic locations and station IDs defined in a JSON file (default: data.json)
+Station IDs defined in a JSON file (default: data.json)
 ```
 
 ## Installation
@@ -26,12 +38,13 @@ Set AIRLY environment variable (or put `AIRLY=<token>` in `.env`)
 Usage
 
 ```
-python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--preview PNG] [-v]
---datafile: Path to the JSON file containing geographic locations and station IDs. Default is data.json.
+python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--preview PNG] [--full-refresh] [-v]
+--datafile: Path to the JSON file containing station IDs. Default is data.json.
 --rotate: Rotate the image by 180 degrees (optional).
---city: Specify the city for weather conditions.
+--city: Specify the city whose IMGW station gives the wind (a key under `wind_stations`).
 --location: Specify the Airly station (a key under `stations` in the data file).
 --preview: Save the rendered image to a PNG file instead of using the display (works without the HAT).
+--full-refresh: Always do a full refresh of the display, even when nothing changed.
 -v, --verbose: Enable debug logging.
 ```
 
@@ -41,7 +54,7 @@ python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--loc
 python weather_display.py --rotate --city warsaw --location warsaw_station
 ```
 
-This command will display weather conditions for Warsaw, Poland, using the station with ID warsaw_station and rotate the output image.
+This command will display weather conditions from the Airly station saved as warsaw_station, with wind from the IMGW station saved for warsaw, and rotate the output image.
 
 For usage run:
 
@@ -51,7 +64,6 @@ python weather_display.py --help
 
 ## Adding locations
 
-- Add the city coordinates under `geographic_locations` in `data.json`
 - Add the Airly installation ID under `stations` in `data.json` (name -> ID)
 - Optionally add the IMGW synoptic station ID under `wind_stations` (city -> ID, e.g. `"lodz": "12465"`); station list: https://danepubliczne.imgw.pl/api/data/synop
 

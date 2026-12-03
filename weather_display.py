@@ -4,6 +4,13 @@
 Flow: read config -> fetch data -> render image in memory -> push it to the display once.
 The display is touched only at the very end, so a network failure never leaves it
 half-drawn and the panel spends as little time powered as possible.
+
+Between runs the script keeps the last shown image and the last good readings next to
+itself (STATE_FILE, LAST_IMAGE_FILE). That lets it:
+  * skip the display entirely when the new image is identical to what is on screen,
+  * use the fast, flicker-free partial refresh, with a full refresh now and then to
+    clear ghosting,
+  * keep showing the last readings, marked with their time, when Airly is unreachable.
 """
 import argparse
 import json
@@ -11,9 +18,10 @@ import logging
 import math
 import os
 import sys
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from functools import lru_cache
 from typing import Optional
 from urllib.error import HTTPError, URLError
@@ -26,6 +34,8 @@ from PIL import Image, ImageChops, ImageDraw, ImageFont
 BASE_DIR = os.path.dirname(os.path.realpath(__file__))
 PIC_DIR = os.path.join(BASE_DIR, "pic")
 LIB_DIR = os.path.join(BASE_DIR, "lib")
+STATE_FILE = os.path.join(BASE_DIR, ".state.json")
+LAST_IMAGE_FILE = os.path.join(BASE_DIR, ".last_display.png")
 
 # Waveshare 2.13" V4 panel in landscape orientation (EPD_HEIGHT x EPD_WIDTH).
 CANVAS_W, CANVAS_H = 250, 122
@@ -33,12 +43,19 @@ WHITE, BLACK = 255, 0
 FONT_FILE = "Font.ttc"
 FONT_SIZE = 24
 
-AIRLY_URL = "https://airapi.airly.eu/v2/measurements/point"
+# "location" returns the readings of exactly this installation; "point" would interpolate
+# nearby sensors for given coordinates (and silently ignore locationId).
+AIRLY_URL = "https://airapi.airly.eu/v2/measurements/location"
 IMGW_SYNOP_URL = "https://danepubliczne.imgw.pl/api/data/synop/id/{}"
 WIND_MAX_AGE = timedelta(hours=3)  # IMGW publishes hourly; skip wind if the feed got stuck
 HTTP_TIMEOUT_S = 10
 HTTP_RETRIES = 3        # right after boot (cron @reboot) the network may not be up yet
 HTTP_RETRY_DELAY_S = 10
+
+# Partial refreshes are fast and do not flash, but leave faint ghosting that builds up;
+# a full refresh clears it. Do one after this many partial ones or this much time.
+PARTIAL_REFRESHES_BEFORE_FULL = 5
+FULL_REFRESH_MAX_AGE = timedelta(hours=12)
 
 log = logging.getLogger("weather_display")
 
@@ -61,8 +78,8 @@ def parse_args():
     parser.add_argument(
         "--city", default="lodz",
         help=(
-            "City to check weather conditions.\n"
-            "The city should be available in datafile under geographic_locations."
+            "City used to pick the IMGW station for wind.\n"
+            "The city should be available in datafile under wind_stations (optional)."
         ),
     )
     parser.add_argument(
@@ -76,6 +93,10 @@ def parse_args():
         "--preview", metavar="PNG",
         help="Save the rendered image to a file instead of using the display\n"
              "(works without the e-Paper HAT, e.g. on a laptop).",
+    )
+    parser.add_argument(
+        "--full-refresh", action="store_true",
+        help="Always do a full display refresh, even if the image did not change.",
     )
     parser.add_argument(
         "-v", "--verbose", action="store_true",
@@ -118,8 +139,8 @@ def fetch_json(url, headers=None, retries=HTTP_RETRIES):
     raise ConnectionError(f"Could not fetch {url}: {error}")
 
 
-def fetch_airly(lat, lon, location_id, token):
-    query = urlencode({"lat": lat, "lng": lon, "locationId": location_id})
+def fetch_airly(location_id, token):
+    query = urlencode({"locationId": location_id})
     payload = fetch_json(
         f"{AIRLY_URL}?{query}",
         headers={"Accept": "application/json", "apikey": token},
@@ -141,8 +162,7 @@ def fetch_airly(lat, lon, location_id, token):
 def fetch_imgw_wind(station_id):
     """Latest wind (speed m/s, direction deg) from an IMGW synoptic station, or (None, None)."""
     try:
-        # Single attempt: Airly already succeeded, so the network is up; wind is optional.
-        synop = fetch_json(IMGW_SYNOP_URL.format(station_id), retries=1)
+        synop = fetch_json(IMGW_SYNOP_URL.format(station_id))
         measured = datetime.strptime(
             f"{synop['data_pomiaru']} {synop['godzina_pomiaru']}", "%Y-%m-%d %H"
         ).replace(tzinfo=timezone.utc)
@@ -158,18 +178,74 @@ def fetch_imgw_wind(station_id):
 def load_weather(args):
     with open(args.datafile) as f:
         config = json.load(f)
-    geo = config["geographic_locations"][args.city]
     location_id = config["stations"][args.location]
 
     token = os.environ.get("AIRLY")
     if not token:
         raise RuntimeError("Missing API token: set AIRLY in .env or environment")
 
-    weather = fetch_airly(geo["latitude"], geo["longitude"], location_id, token)
+    # Both requests mostly wait on the network, so fetch the wind in the background meanwhile.
+    wind = {}
     wind_station = config.get("wind_stations", {}).get(args.city)
+    wind_thread = None
     if wind_station:
-        weather.wind_speed, weather.wind_dir = fetch_imgw_wind(wind_station)
+        wind_thread = threading.Thread(
+            target=lambda: wind.update(reading=fetch_imgw_wind(wind_station)), daemon=True
+        )
+        wind_thread.start()
+
+    weather = fetch_airly(location_id, token)
+    if wind_thread:
+        wind_thread.join()
+        weather.wind_speed, weather.wind_dir = wind.get("reading", (None, None))
     return weather
+
+
+# ------------------------------------------------------------------------ State
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    # Write-then-rename, so a power cut mid-write never leaves a corrupt file behind.
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp, STATE_FILE)
+
+
+def load_last_image():
+    try:
+        with Image.open(LAST_IMAGE_FILE) as img:
+            return img.convert("1")
+    except (OSError, ValueError):
+        return None
+
+
+def save_last_image(image):
+    tmp = LAST_IMAGE_FILE + ".tmp.png"
+    image.save(tmp)
+    os.replace(tmp, LAST_IMAGE_FILE)
+
+
+def needs_full_refresh(state, now):
+    if state.get("partial_refreshes", 0) >= PARTIAL_REFRESHES_BEFORE_FULL:
+        return True
+    try:
+        last_full = datetime.fromisoformat(state["last_full_refresh"])
+    except (KeyError, ValueError):
+        return True
+    return now - last_full > FULL_REFRESH_MAX_AGE
+
+
+def stale_label(updated, now):
+    """When the shown readings were taken: time today, otherwise the date."""
+    return updated.strftime("%H:%M") if updated.date() == now.date() else f"{updated.day}.{updated.month:02d}"
 
 
 # ---------------------------------------------------------------------- Drawing
@@ -178,10 +254,11 @@ def load_weather(args):
 #
 #   +---------+--------------------+--------+
 #   | PM2.5   | wind  sun (or sky) | cal 48 |   week panel, always white on black:
-#   | value   | temperature        |  N     |     even ISO weeks: calendar + number,
-#   | ------- | ------------------ |        |       big N, smiley
-#   | PM10    | humidity           |  :)    |     odd ISO weeks: larger calendar above
-#   | value   | pressure           |        |       the number, centred vertically
+#   | value   | temperature        |  N     |     calendar + ISO week number at the top
+#   | ------- | ------------------ |  :)    |       in every week,
+#   | PM10    | humidity           |        |     "N" and a smiley below it in even weeks,
+#   | value   | pressure           | !14:20 |     an art deco sunburst there in odd weeks,
+#   |         |                    |        |     "!" + time of the readings when they are old
 #   +---------+--------------------+--------+
 #
 # Values are drawn large with a smaller unit on the same baseline (e.g. "-12.7" + "°C").
@@ -314,6 +391,16 @@ def wind_sector(wind_from_deg):
     return round(((wind_from_deg + 180) % 360) / 45) % 8
 
 
+def pixel_art(rows):
+    """1-bit image from rows of text: "#" = black pixel, anything else = white."""
+    image = Image.new("1", (len(rows[0]), len(rows)), WHITE)
+    for y, row in enumerate(rows):
+        for x, pixel in enumerate(row):
+            if pixel == "#":
+                image.putpixel((x, y), BLACK)
+    return image
+
+
 @lru_cache(maxsize=None)
 def wind_dial_image(sector):
     """Ring with the arrow for the given sector inside; just the ring when sector is None."""
@@ -325,11 +412,7 @@ def wind_dial_image(sector):
                 dial.putpixel((x, y), BLACK)
     if sector is not None:
         rows, mirrors = ARROW_SECTORS[sector]
-        arrow = Image.new("1", (len(rows[0]), len(rows)), WHITE)
-        for y, row in enumerate(rows):
-            for x, pixel in enumerate(row):
-                if pixel == "#":
-                    arrow.putpixel((x, y), BLACK)
+        arrow = pixel_art(rows)
         for mirror in mirrors:
             arrow = arrow.transpose(mirror)
         dial.paste(arrow, (c - arrow.width // 2, c - arrow.height // 2))
@@ -388,10 +471,10 @@ def draw_sky(canvas, x, y):
 
 
 def draw_reading(canvas, icon_y, baseline, value, pattern, unit, icon):
-    if value is None:
-        draw_sky(canvas, READINGS_X, icon_y)  # decorative filler instead of an empty slot
-        return
     canvas.icon(READINGS_X, icon_y, icon)
+    if value is None:
+        canvas.text(READINGS_TEXT_X, baseline, "--", anchor="ls")
+        return
     canvas.value_with_unit(READINGS_TEXT_X, baseline, pattern.format(value), unit)
 
 
@@ -413,44 +496,156 @@ def draw_conditions(canvas, weather):
     draw_reading(canvas, 96, 115, weather.pres, "{:.0f}", "hPa", "pressure.bmp")
 
 
-def week_panel(week):
-    """Week panel image, drawn black on white and returned inverted (white on black)."""
+# 24 px version of emote_smile.bmp (32 px) for the week panel, so the "N" and the smiley
+# fit above the stale-data marker. Only the left half is drawn; the right is its mirror.
+SMILE_SMALL_LEFT_HALF = (
+    ".........###",
+    "......######",
+    ".....###....",
+    "....##......",
+    "...##.......",
+    "..##........",
+    ".##.........",
+    ".##.........",
+    "##...####...",
+    "##..#....#..",
+    "##..........",
+    "##..........",
+    "##..........",
+    "##..........",
+    "##..........",
+    ".##.........",
+    ".##..#......",
+    ".##...##....",
+    "..##...#####",
+    "...##.....##",
+    "....##......",
+    ".....###....",
+    "......######",
+    ".........###",
+)
+
+# Week panel layout (y positions inside the 60 x 122 panel), the same in every week:
+#   calendar + week number at the top, in even weeks "N" and a smiley below it,
+#   and the "!HH:MM" stale-data marker in the bottom strip when the readings are old.
+WEEK_TOP_Y = 3
+WEEK_NUMBER_SIZE = 22
+WEEK_N_Y = 33
+DECO_N_SIZE = 24        # art deco "N": square, heavy strokes with a thin inline
+DECO_N_STROKE = 5
+WEEK_SMILE_Y = 70
+STALE_FONT_SIZE = 16
+STALE_BASELINE = CANVAS_H - 7
+SUNBURST_TOP, SUNBURST_BOTTOM = 31, 97   # art deco sunburst filling odd weeks
+SUNBURST_RAYS = 12                       # rays split the half circle into this many parts
+
+
+@lru_cache(maxsize=None)
+def deco_n_image():
+    """Art deco "N": heavy strokes with one thin line running inside all of them.
+
+    Built row by row, so every stroke is exactly DECO_N_STROKE wide with the inline in
+    its middle ("##.##"), and the letter is the same when turned upside down.
+    """
+    size, stroke = DECO_N_SIZE, DECO_N_STROKE
+    end, inline = size - 1, stroke // 2
+    rows = []
+    for y in range(size):
+        row = ["."] * size
+        diagonal = round(y * (size - stroke) / end)   # left edge of the diagonal stroke
+        for x0 in (0, diagonal, size - stroke):        # left stem, diagonal, right stem
+            row[x0:x0 + stroke] = "#" * stroke
+        if 0 < y < end:                                # inline stops 1 px short of the ends
+            for x0 in (0, diagonal, size - stroke):
+                row[x0 + inline] = "."
+        rows.append("".join(row))
+    return pixel_art(rows)
+
+
+@lru_cache(maxsize=None)
+def small_smile_image():
+    return pixel_art([row + row[::-1] for row in SMILE_SMALL_LEFT_HALF])
+
+
+@lru_cache(maxsize=None)
+def sunburst_image(width):
+    """Art deco sunburst in a thin frame: half sun at the bottom, rays out to the frame.
+
+    Drawn once and then made exactly symmetric by mirroring the left half onto the right.
+    """
+    height = SUNBURST_BOTTOM - SUNBURST_TOP + 1
+    image = Image.new("1", (width, height), WHITE)
+    draw = ImageDraw.Draw(image)
+    left, right, bottom = LINE_INSET, width - 1 - LINE_INSET, height - 1
+    cx = (width - 1) / 2
+    sun_r, ring_r, rays_from = 5, 8, 11
+
+    draw.rectangle((left, 0, right, bottom), outline=BLACK)
+    draw.pieslice((cx - sun_r, bottom - sun_r, cx + sun_r, bottom + sun_r), 180, 360, fill=BLACK)
+    draw.arc((cx - ring_r, bottom - ring_r, cx + ring_r, bottom + ring_r), 180, 360, fill=BLACK)
+    for i in range(1, SUNBURST_RAYS):
+        angle = math.pi * i / SUNBURST_RAYS
+        dx, dy = -math.cos(angle), -math.sin(angle)
+        # Ray ends where it meets the frame: the side for flat rays, the top for steep ones.
+        to_side = (cx - left) / abs(dx) if abs(dx) > 1e-9 else math.inf
+        length = min(to_side, bottom / -dy)
+        draw.line((cx + dx * rays_from, bottom + dy * rays_from,
+                   cx + dx * length, bottom + dy * length), fill=BLACK)
+
+    half = image.crop((0, 0, width // 2, height))
+    image.paste(half.transpose(Image.FLIP_LEFT_RIGHT), (width - width // 2, 0))
+    return image
+
+
+def draw_stale_marker(panel, label):
+    """'!' plus the time of the last good readings, at the bottom of the panel."""
+    font, mark, gap = load_font(STALE_FONT_SIZE), "!", 2
+    x = round(panel.width / 2 - (font.getlength(mark) + gap + font.getlength(label)) / 2)
+    panel.text(x, STALE_BASELINE, mark, STALE_FONT_SIZE, anchor="ls")
+    panel.text(x + font.getlength(mark) + gap, STALE_BASELINE, label, STALE_FONT_SIZE, anchor="ls")
+
+
+def week_panel(week, stale_label=None):
+    """Week panel image, drawn black on white and returned inverted (white on black).
+
+    stale_label: when set, the readings are old (Airly unreachable) and the panel shows
+    "!" with that label at the bottom.
+    """
     panel = Canvas(WEEK_PANEL_W, CANVAS_H)
     cx = panel.width // 2
-    text = str(week)
-    if week % 2 == 0:
-        calendar, gap, size = "calendar_big_01.bmp", 2, 22
-        icon_w = load_icon(calendar).width
-        x = round(cx - (icon_w + gap + load_font(size).getlength(text)) / 2)
-        panel.icon(x, 3, calendar)
-        panel.text_left_middle(x + icon_w + gap, 14, text, size)
-        panel.text_centered(cx, 34, "N", 44)
-        panel.icon_centered(cx, 84, "emote_smile.bmp")
-        return ImageChops.invert(panel.image)
 
-    # Calendar + number as one block, centred on the middle of the screen height.
-    calendar, gap = "calendar_big_02.bmp", 6
-    icon_h = load_icon(calendar).height
-    _, text_top, _, text_bottom = load_font(FONT_SIZE).getbbox(text, anchor="mt")
-    y = round((panel.height - (icon_h + gap + text_bottom - text_top)) / 2)
-    panel.icon_centered(cx, y, calendar)
-    panel.text_centered(cx, y + icon_h + gap - text_top, text)
+    calendar, gap, text = "calendar_big_01.bmp", 2, str(week)
+    icon = load_icon(calendar)
+    x = round(cx - (icon.width + gap + load_font(WEEK_NUMBER_SIZE).getlength(text)) / 2)
+    panel.icon(x, WEEK_TOP_Y, calendar)
+    panel.text_left_middle(x + icon.width + gap, WEEK_TOP_Y + icon.height // 2, text, WEEK_NUMBER_SIZE)
+
+    if week % 2 == 0:
+        letter = deco_n_image()
+        panel.paste(letter, cx - letter.width // 2, WEEK_N_Y)
+        smile = small_smile_image()
+        panel.paste(smile, cx - smile.width // 2, WEEK_SMILE_Y)
+    else:
+        panel.paste(sunburst_image(panel.width), 0, SUNBURST_TOP)
+    if stale_label:
+        draw_stale_marker(panel, stale_label)
     return ImageChops.invert(panel.image)
 
 
-def render(weather, week, rotate=False):
+def render(weather, week, rotate=False, stale_label=None):
     canvas = Canvas()
     draw_lines(canvas)
     draw_air_quality(canvas, weather)
     draw_conditions(canvas, weather)
-    canvas.paste(week_panel(week), WEEK_PANEL_X, 0)
+    canvas.paste(week_panel(week, stale_label), WEEK_PANEL_X, 0)
     draw_left_corners(canvas)
     return canvas.image.rotate(180) if rotate else canvas.image
 
 
 # ---------------------------------------------------------------------- Display
 
-def show_on_epaper(image):
+def show_on_epaper(image, on_screen=None):
+    """Full refresh when on_screen is None, otherwise a partial one from on_screen to image."""
     # Imported lazily: the driver probes the board and sets up GPIO/SPI on import,
     # which is slow on a Pi Zero and impossible off-device (e.g. with --preview).
     if LIB_DIR not in sys.path:
@@ -461,8 +656,16 @@ def show_on_epaper(image):
     if epd.init() != 0:
         raise RuntimeError("e-Paper initialisation failed")
     try:
-        # A single full refresh; it also removes ghosting, so no epd.Clear() beforehand.
-        epd.displayPartBaseImage(epd.getbuffer(image))
+        if on_screen is None:
+            # Full refresh: flashes, but removes ghosting, so no epd.Clear() beforehand.
+            epd.displayPartBaseImage(epd.getbuffer(image))
+        else:
+            # The panel lost power since the last run, so the controller no longer knows
+            # what it shows. Load that into the "previous image" RAM (0x26) first; the
+            # partial update then switches only the pixels that differ.
+            epd.send_command(0x26)
+            epd.send_data2(epd.getbuffer(on_screen))
+            epd.displayPartial(epd.getbuffer(image))
     finally:
         log.info("Putting the display to sleep")
         epd.sleep()
@@ -479,15 +682,41 @@ def main():
     load_dotenv(os.path.join(BASE_DIR, ".env"))
 
     try:
-        weather = load_weather(args)
+        state = load_state()
+        now = datetime.now()
+        label = None
+        try:
+            weather = load_weather(args)
+            state["weather"], state["updated"] = asdict(weather), now.isoformat()
+        except Exception:
+            if "weather" not in state:
+                raise
+            log.exception("Could not fetch new readings, showing the last ones")
+            weather = Weather(**state["weather"])
+            label = stale_label(datetime.fromisoformat(state["updated"]), now)
         log.info("Weather: %s", weather)
+
         week = date.today().isocalendar()[1]  # ISO 8601 week number
-        image = render(weather, week, rotate=args.rotate)
+        image = render(weather, week, rotate=args.rotate, stale_label=label)
         if args.preview:
             image.save(args.preview)
             log.info("Preview saved to %s", args.preview)
-        else:
+            return 0
+
+        on_screen = load_last_image()
+        if on_screen is not None and not args.full_refresh and on_screen.tobytes() == image.tobytes():
+            log.info("Image unchanged, leaving the display asleep")
+        elif on_screen is None or args.full_refresh or needs_full_refresh(state, now):
+            log.info("Full refresh")
             show_on_epaper(image)
+            save_last_image(image)
+            state["partial_refreshes"], state["last_full_refresh"] = 0, now.isoformat()
+        else:
+            log.info("Partial refresh")
+            show_on_epaper(image, on_screen)
+            save_last_image(image)
+            state["partial_refreshes"] = state.get("partial_refreshes", 0) + 1
+        save_state(state)
     except Exception:
         log.exception("Failed to update the weather display")
         return 1
