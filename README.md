@@ -8,7 +8,9 @@ Wind speed (m/s) and direction come from the IMGW public data API (no token need
 
 Air quality, temperature, humidity and pressure are read from one Airly installation (by its ID), not interpolated from nearby sensors.
 
-The right-hand panel (white on black) shows a calendar icon with the current ISO 8601 week number at the top, the same in every week; in even weeks an "N" and a smiley appear below it.
+The right-hand panel (white on black) shows a calendar icon with the current ISO 8601 week number at the top, the same in every week; in even weeks an art deco "N" and a smiley appear below it.
+
+In odd weeks the rest of the panel is an art deco sky showing where the sun really is at the coordinates of `--city` (under `geographic_locations`), recalculated at every refresh. The frame is today's sky seen facing south: the sun rises at the left edge, climbs until it culminates at the top and sets at the right edge; the bottom line is the horizon. Rays go from the sun to the frame. At night the sun sits on the horizon and is only dotted in. Without coordinates a static sunburst is shown.
 
 ### Refreshing and old data
 
@@ -27,7 +29,7 @@ Python 3.x installed on your system
 Waveshare 2.13inch Touch e-Paper HAT screen
 Environment variable with the API token (AIRLY), e.g. in `.env`
 python-dotenv and Pillow Python packages installed (plus gpiozero/spidev on the Pi)
-Station IDs defined in a JSON file (default: data.json)
+Station IDs (and optionally coordinates) defined in a JSON file (default: data.json)
 ```
 
 ## Installation
@@ -39,9 +41,9 @@ Usage
 
 ```
 python3 weather_display.py [--datafile DATAFILE] [--rotate] [--city CITY] [--location LOCATION] [--preview PNG] [--full-refresh] [-v]
---datafile: Path to the JSON file containing station IDs. Default is data.json.
+--datafile: Path to the JSON file containing station IDs and coordinates. Default is data.json.
 --rotate: Rotate the image by 180 degrees (optional).
---city: Specify the city whose IMGW station gives the wind (a key under `wind_stations`).
+--city: Specify the city whose IMGW station gives the wind (a key under `wind_stations`) and whose coordinates give the sun position (a key under `geographic_locations`).
 --location: Specify the Airly station (a key under `stations` in the data file).
 --preview: Save the rendered image to a PNG file instead of using the display (works without the HAT).
 --full-refresh: Always do a full refresh of the display, even when nothing changed.
@@ -64,6 +66,7 @@ python weather_display.py --help
 
 ## Adding locations
 
+- Optionally add the city coordinates under `geographic_locations` (for the sun position)
 - Add the Airly installation ID under `stations` in `data.json` (name -> ID)
 - Optionally add the IMGW synoptic station ID under `wind_stations` (city -> ID, e.g. `"lodz": "12465"`); station list: https://danepubliczne.imgw.pl/api/data/synop
 

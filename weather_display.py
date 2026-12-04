@@ -78,8 +78,8 @@ def parse_args():
     parser.add_argument(
         "--city", default="lodz",
         help=(
-            "City used to pick the IMGW station for wind.\n"
-            "The city should be available in datafile under wind_stations (optional)."
+            "City used for the wind (IMGW station under wind_stations) and\n"
+            "the sun position (coordinates under geographic_locations); both optional."
         ),
     )
     parser.add_argument(
@@ -175,9 +175,12 @@ def fetch_imgw_wind(station_id):
         return None, None
 
 
-def load_weather(args):
-    with open(args.datafile) as f:
-        config = json.load(f)
+def load_config(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def load_weather(args, config):
     location_id = config["stations"][args.location]
 
     token = os.environ.get("AIRLY")
@@ -199,6 +202,55 @@ def load_weather(args):
         wind_thread.join()
         weather.wind_speed, weather.wind_dir = wind.get("reading", (None, None))
     return weather
+
+
+# -------------------------------------------------------------------------- Sun
+
+@dataclass(frozen=True)
+class SunSky:
+    azimuth: float      # degrees from north, clockwise (90 = east, 180 = south)
+    elevation: float    # degrees above the horizon, negative at night
+    day_peak: float     # today's highest elevation (at culmination): the top of the sky
+    half_arc: float     # degrees from today's sunrise azimuth to south: the sides of the sky
+
+
+def sun_position(lat, lon, when):
+    """(azimuth, elevation) in degrees for an aware datetime; NOAA approximation (< 1°)."""
+    when = when.astimezone(timezone.utc)
+    hours = when.hour + when.minute / 60 + when.second / 3600
+    g = 2 * math.pi / 365 * (when.timetuple().tm_yday - 1 + (hours - 12) / 24)
+    eq_time = 229.18 * (0.000075 + 0.001868 * math.cos(g) - 0.032077 * math.sin(g)
+                        - 0.014615 * math.cos(2 * g) - 0.040849 * math.sin(2 * g))
+    decl = (0.006918 - 0.399912 * math.cos(g) + 0.070257 * math.sin(g)
+            - 0.006758 * math.cos(2 * g) + 0.000907 * math.sin(2 * g)
+            - 0.002697 * math.cos(3 * g) + 0.00148 * math.sin(3 * g))
+    hour_angle = math.radians((hours * 60 + eq_time + 4 * lon) / 4 - 180)
+    lat_r = math.radians(lat)
+    cos_zenith = (math.sin(lat_r) * math.sin(decl)
+                  + math.cos(lat_r) * math.cos(decl) * math.cos(hour_angle))
+    elevation = 90 - math.degrees(math.acos(max(-1.0, min(1.0, cos_zenith))))
+    azimuth = math.degrees(math.atan2(
+        math.sin(hour_angle),
+        math.cos(hour_angle) * math.sin(lat_r) - math.tan(decl) * math.cos(lat_r),
+    )) + 180
+    return azimuth % 360, elevation
+
+
+def sun_sky(lat, lon, now):
+    """Sun at this moment (now must be timezone-aware), plus today's path to scale the sky."""
+    azimuth, elevation = sun_position(lat, lon, now)
+
+    # Today's path, sampled every 10 minutes: how high the sun gets and where it rises.
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = [sun_position(lat, lon, midnight + timedelta(minutes=m)) for m in range(0, 24 * 60, 10)]
+    day_peak = max(el for _, el in day)
+    sunrise_az = next((az for az, el in day if el >= 0), 90.0)
+    return SunSky(
+        azimuth=round(azimuth, 1),
+        elevation=round(elevation, 1),
+        day_peak=round(max(day_peak, 1.0), 1),
+        half_arc=round(max(180 - sunrise_az, 1.0), 1),
+    )
 
 
 # ------------------------------------------------------------------------ State
@@ -257,7 +309,8 @@ def stale_label(updated, now):
 #   | value   | temperature        |  N     |     calendar + ISO week number at the top
 #   | ------- | ------------------ |  :)    |       in every week,
 #   | PM10    | humidity           |        |     "N" and a smiley below it in even weeks,
-#   | value   | pressure           | !14:20 |     an art deco sunburst there in odd weeks,
+#   | value   | pressure           | !14:20 |     an art deco sky with the real sun position
+#   |         |                    |        |       there in odd weeks,
 #   |         |                    |        |     "!" + time of the readings when they are old
 #   +---------+--------------------+--------+
 #
@@ -538,6 +591,9 @@ STALE_FONT_SIZE = 16
 STALE_BASELINE = CANVAS_H - 7
 SUNBURST_TOP, SUNBURST_BOTTOM = 31, 97   # art deco sunburst filling odd weeks
 SUNBURST_RAYS = 12                       # rays split the half circle into this many parts
+SUN_DISC_R, SUN_RING_R, SUN_RAYS_FROM = 5, 8, 11
+SUN_RAY_STEP = 15       # degrees between the rays of the positioned sun
+FAINT_DOT_EVERY = 3     # at night only every 3rd pixel of the sun and its rays is drawn
 
 
 @lru_cache(maxsize=None)
@@ -597,6 +653,69 @@ def sunburst_image(width):
     return image
 
 
+def _dotted_line(draw, x0, y0, x1, y1):
+    length = math.hypot(x1 - x0, y1 - y0)
+    for step in range(0, int(length) + 1, FAINT_DOT_EVERY):
+        t = step / length if length else 0
+        draw.point((round(x0 + (x1 - x0) * t), round(y0 + (y1 - y0) * t)), fill=BLACK)
+
+
+def _dotted_circle(draw, cx, cy, r):
+    count = max(8, round(2 * math.pi * r / FAINT_DOT_EVERY))
+    for i in range(count):
+        a = 2 * math.pi * i / count
+        draw.point((round(cx + r * math.cos(a)), round(cy + r * math.sin(a))), fill=BLACK)
+
+
+@lru_cache(maxsize=None)
+def sky_image(width, sun):
+    """Art deco sky with the sun where it really is, seen facing south.
+
+    The frame is today's sky: the sun rises at the left edge, touches the top when it
+    culminates and sets at the right edge; the bottom line is the horizon.
+    Rays go from the sun to the frame in every direction. At night the sun sits on
+    the horizon and is only dotted in.
+    """
+    height = SUNBURST_BOTTOM - SUNBURST_TOP + 1
+    image = Image.new("1", (width, height), WHITE)
+    left, right, bottom = LINE_INSET, width - 1 - LINE_INSET, height - 1
+    sky = Image.new("1", (right - left + 1, height), WHITE)   # frame-sized, clips the rays
+    draw = ImageDraw.Draw(sky)
+    margin = SUN_RING_R + 1
+    mid = (sky.width - 1) / 2
+
+    # At night the azimuth is outside today's arc, so the sun waits on the horizon at the
+    # west edge until midnight and at the east edge after it.
+    side = max(-1.0, min(1.0, (sun.azimuth - 180) / sun.half_arc))
+    x = mid + side * (mid - margin)
+    night = sun.elevation < 0
+    if night:
+        y = bottom
+    else:
+        y = max(margin, bottom - sun.elevation / sun.day_peak * (bottom - margin))
+    x, y = round(x), round(y)
+
+    far = sky.width + sky.height
+    for angle in range(0, 360, SUN_RAY_STEP):
+        dx, dy = math.sin(math.radians(angle)), -math.cos(math.radians(angle))
+        start = (x + dx * SUN_RAYS_FROM, y + dy * SUN_RAYS_FROM)
+        end = (x + dx * far, y + dy * far)
+        if night:
+            _dotted_line(draw, *start, *end)
+        else:
+            draw.line((start, end), fill=BLACK)
+    if night:
+        _dotted_circle(draw, x, y, SUN_RING_R)
+        _dotted_circle(draw, x, y, SUN_DISC_R - 2)
+    else:
+        draw.ellipse((x - SUN_DISC_R, y - SUN_DISC_R, x + SUN_DISC_R, y + SUN_DISC_R), fill=BLACK)
+        draw.ellipse((x - SUN_RING_R, y - SUN_RING_R, x + SUN_RING_R, y + SUN_RING_R), outline=BLACK)
+    draw.rectangle((0, 0, sky.width - 1, bottom), outline=BLACK)
+
+    image.paste(sky, (left, 0))
+    return image
+
+
 def draw_stale_marker(panel, label):
     """'!' plus the time of the last good readings, at the bottom of the panel."""
     font, mark, gap = load_font(STALE_FONT_SIZE), "!", 2
@@ -605,11 +724,12 @@ def draw_stale_marker(panel, label):
     panel.text(x + font.getlength(mark) + gap, STALE_BASELINE, label, STALE_FONT_SIZE, anchor="ls")
 
 
-def week_panel(week, stale_label=None):
+def week_panel(week, stale_label=None, sun=None):
     """Week panel image, drawn black on white and returned inverted (white on black).
 
     stale_label: when set, the readings are old (Airly unreachable) and the panel shows
     "!" with that label at the bottom.
+    sun: SunSky for odd weeks; without it a static, decorative sunburst is drawn.
     """
     panel = Canvas(WEEK_PANEL_W, CANVAS_H)
     cx = panel.width // 2
@@ -626,18 +746,19 @@ def week_panel(week, stale_label=None):
         smile = small_smile_image()
         panel.paste(smile, cx - smile.width // 2, WEEK_SMILE_Y)
     else:
-        panel.paste(sunburst_image(panel.width), 0, SUNBURST_TOP)
+        sky = sky_image(panel.width, sun) if sun else sunburst_image(panel.width)
+        panel.paste(sky, 0, SUNBURST_TOP)
     if stale_label:
         draw_stale_marker(panel, stale_label)
     return ImageChops.invert(panel.image)
 
 
-def render(weather, week, rotate=False, stale_label=None):
+def render(weather, week, rotate=False, stale_label=None, sun=None):
     canvas = Canvas()
     draw_lines(canvas)
     draw_air_quality(canvas, weather)
     draw_conditions(canvas, weather)
-    canvas.paste(week_panel(week, stale_label), WEEK_PANEL_X, 0)
+    canvas.paste(week_panel(week, stale_label, sun), WEEK_PANEL_X, 0)
     draw_left_corners(canvas)
     return canvas.image.rotate(180) if rotate else canvas.image
 
@@ -682,11 +803,12 @@ def main():
     load_dotenv(os.path.join(BASE_DIR, ".env"))
 
     try:
+        config = load_config(args.datafile)
         state = load_state()
         now = datetime.now()
         label = None
         try:
-            weather = load_weather(args)
+            weather = load_weather(args, config)
             state["weather"], state["updated"] = asdict(weather), now.isoformat()
         except Exception:
             if "weather" not in state:
@@ -696,8 +818,15 @@ def main():
             label = stale_label(datetime.fromisoformat(state["updated"]), now)
         log.info("Weather: %s", weather)
 
+        sun = None
+        coords = config.get("geographic_locations", {}).get(args.city)
+        if coords:
+            sun = sun_sky(float(coords["latitude"]), float(coords["longitude"]),
+                          now.astimezone())
+            log.info("Sun: %s", sun)
+
         week = date.today().isocalendar()[1]  # ISO 8601 week number
-        image = render(weather, week, rotate=args.rotate, stale_label=label)
+        image = render(weather, week, rotate=args.rotate, stale_label=label, sun=sun)
         if args.preview:
             image.save(args.preview)
             log.info("Preview saved to %s", args.preview)

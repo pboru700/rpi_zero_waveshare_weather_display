@@ -1,4 +1,10 @@
 {
+  "geographic_locations": {
+    "lodz": {
+      "latitude": "51.759445",
+      "longitude": "19.457216"
+    }
+  },
   "stations": {
     "lodz_bartoka": "8173"
   },
